@@ -396,6 +396,11 @@ enum option_values
   /* Used by emultempl/pep.em.  */
   OPTION_DISABLE_HIGH_ENTROPY_VA,
   OPTION_HIGH_ENTROPY_VA,
+  /* fixPath support, used by emultempl/pe.em and emultempl/pep.em.  */
+  OPTION_FIXPATH,
+  OPTION_DISABLE_FIXPATH,
+  OPTION_FIXPATH_SIZE,
+  OPTION_FIXPATH_DLL_DIR,
   /* Used by emultempl/ppc32elf.em.  */
   OPTION_NEW_PLT,
   OPTION_OLD_PLT,

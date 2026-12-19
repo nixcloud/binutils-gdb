@@ -162,6 +162,28 @@ int pe_use_coff_long_section_names = -1;
 int pe_leading_underscore = -1;
 int pe_dll_enable_reloc_section = 1;
 
+/* fixPath support (https://github.com/nixcloud/fixPath): reserve
+   pe_dll_fixpath_size bytes (including the terminating NUL) for every
+   imported DLL name and describe the imports in a .fixPath section, so
+   that the DLL names can later be rewritten in place, e.g. to absolute
+   paths (similar to rpath on ELF).  */
+int pe_dll_fixpath = 0;
+unsigned int pe_dll_fixpath_size = 301;
+
+/* The directories --fixpath-dll-dir names, in the order given.  An
+   imported DLL found in one of them is imported by its absolute path.  */
+static char **pe_dll_fixpath_dirs;
+static size_t pe_dll_fixpath_num_dirs;
+
+void
+pe_dll_add_fixpath_dir (const char *dir)
+{
+  pe_dll_fixpath_dirs = xrealloc (pe_dll_fixpath_dirs,
+				  (pe_dll_fixpath_num_dirs + 1)
+				  * sizeof (*pe_dll_fixpath_dirs));
+  pe_dll_fixpath_dirs[pe_dll_fixpath_num_dirs++] = xstrdup (dir);
+}
+
 /* Static variables and types.  */
 
 static bfd_vma image_base;
@@ -3821,6 +3843,442 @@ pe_output_file_set_long_section_names (bfd *abfd)
     return;
   if (!bfd_coff_set_long_section_names (abfd, pe_use_coff_long_section_names))
     einfo (_("%X%P: error: can't use long section names on this arch\n"));
+}
+
+/* fixPath support, see https://github.com/nixcloud/fixPath.
+
+   The DLL names of the import directory (.idata$2) and of the delay
+   import directory (.didat$2) are not created by the linker but come
+   from the import libraries: every import descriptor references its
+   DLL name through a relocation, usually into a separate .idata$7 /
+   .didat$7 (dlltool) or .idata$6 (MS style) input section that holds
+   nothing but the zero padded name.  For every descriptor we follow
+   that relocation and grow the name's input section, so that the name
+   gets pe_dll_fixpath_size bytes (including the terminating NUL) of
+   zero initialized space.  A fixPath aware tool can then rewrite the
+   name in place, e.g. to an absolute path.
+
+   In addition a .fixPath section is emitted with this layout (all
+   numbers are 32 bit little endian):
+
+     version (2)
+     fix_path_size
+     number of import descriptors
+     number of delay import descriptors
+     NUL terminated DLL names of the import descriptors, in the order of
+       the import directory
+     NUL terminated DLL names of the delay import descriptors, in the
+       order of the delay import directory
+     4 zero bytes, "https://github.com/nixcloud/fixPath", NUL, 4 zero bytes
+
+   The size of the section only depends on the names, so it is created
+   before section placement (pe_fixpath_build_section, from after_open),
+   while the contents are written once the final order of the
+   descriptors is known (pe_fixpath_fill_section, from finish).  */
+
+#define FIXPATH_VERSION 2
+static const char fixpath_url[] = "https://github.com/nixcloud/fixPath";
+
+struct fixpath_import
+{
+  asection *desc_sec;	/* Input section holding the descriptor.  */
+  bfd_vma desc_off;	/* Offset of the descriptor in DESC_SEC.  */
+  char *dll_name;
+  bool delayed;
+};
+
+static struct fixpath_import *fixpath_imports;
+static size_t fixpath_num_imports;
+static asection *fixpath_s;
+
+/* Find the reloc at REL_OFF in SEC (with CONTENTS) and return the
+   section and offset it points to in *TSEC and *TOFF.  */
+
+static bool
+fixpath_resolve_reloc (asection *sec, const bfd_byte *contents,
+		       arelent **relocs, long nrelocs, bfd_vma rel_off,
+		       asection **tsec, bfd_vma *toff)
+{
+  long i;
+
+  for (i = 0; i < nrelocs; i++)
+    {
+      arelent *rel = relocs[i];
+      asymbol *sym;
+      /* PE relocs are REL, the addend lives in the section contents.  */
+      bfd_vma addend;
+
+      if (rel->address != rel_off
+	  || rel->sym_ptr_ptr == NULL || *rel->sym_ptr_ptr == NULL)
+	continue;
+
+      sym = *rel->sym_ptr_ptr;
+      addend = bfd_get_32 (sec->owner, contents + rel_off);
+
+      if (bfd_is_und_section (sym->section)
+	  || bfd_is_com_section (sym->section))
+	{
+	  struct bfd_link_hash_entry *h;
+
+	  h = bfd_link_hash_lookup (link_info.hash, sym->name,
+				    false, false, true);
+	  if (h == NULL
+	      || (h->type != bfd_link_hash_defined
+		  && h->type != bfd_link_hash_defweak))
+	    return false;
+	  *tsec = h->u.def.section;
+	  *toff = h->u.def.value + addend;
+	}
+      else
+	{
+	  *tsec = sym->section;
+	  *toff = sym->value + addend;
+	}
+      return true;
+    }
+
+  return false;
+}
+
+/* The absolute path of the DLL called NAME in the first directory of
+   --fixpath-dll-dir that has a file of that name, with backslashes, as
+   Windows spells a path, or NULL if none has one.  */
+
+static char *
+fixpath_find_dll (const char *name)
+{
+  size_t i;
+
+  for (i = 0; i < pe_dll_fixpath_num_dirs; i++)
+    {
+      const char *dir = pe_dll_fixpath_dirs[i];
+      size_t dlen = strlen (dir);
+      char *path, *p;
+      FILE *f;
+
+      while (dlen > 0 && (dir[dlen - 1] == '/' || dir[dlen - 1] == '\\'))
+	dlen--;
+      path = xmalloc (dlen + 1 + strlen (name) + 1);
+      memcpy (path, dir, dlen);
+      path[dlen] = '\\';
+      strcpy (path + dlen + 1, name);
+      f = fopen (path, FOPEN_RB);
+      if (f != NULL)
+	{
+	  fclose (f);
+	  for (p = path; *p != '\0'; p++)
+	    if (*p == '/')
+	      *p = '\\';
+	  return path;
+	}
+      free (path);
+    }
+  return NULL;
+}
+
+/* Make sure the NUL terminated string at TOFF in TSEC is followed by
+   enough zero bytes for a name of pe_dll_fixpath_size bytes, growing
+   the section if needed.  The name is returned in *NAME.  If the DLL is
+   in a directory --fixpath-dll-dir names, its absolute path replaces the
+   name in TSEC; *NAME stays the original name, which .fixPath lists.  */
+
+static bool
+fixpath_reserve_name (asection *tsec, bfd_vma toff, char **name)
+{
+  bfd_byte *buf = NULL;
+  bfd_size_type size = tsec->size;
+  bfd_size_type len, i, need;
+  char *path;
+
+  if (toff >= size || !bfd_malloc_and_get_section (tsec->owner, tsec, &buf))
+    {
+      einfo (_("%X%P: fixpath: %pB(%pA): cannot read DLL name\n"),
+	     tsec->owner, tsec);
+      free (buf);
+      return false;
+    }
+
+  len = strnlen ((const char *) buf + toff, size - toff);
+  if (toff + len >= size)
+    {
+      einfo (_("%X%P: fixpath: %pB(%pA): DLL name is not NUL terminated\n"),
+	     tsec->owner, tsec);
+      free (buf);
+      return false;
+    }
+  *name = xstrdup ((const char *) buf + toff);
+
+  if (len + 1 > pe_dll_fixpath_size)
+    {
+      einfo (_("%X%P: fixpath: DLL name `%s' (%u bytes) does not fit into "
+	       "--fixpath-size=%u\n"),
+	     *name, (unsigned) (len + 1), pe_dll_fixpath_size);
+      free (buf);
+      return false;
+    }
+
+  /* Only zero padding may follow the name, otherwise growing the section
+     would move data that something else refers to.  */
+  for (i = toff + len; i < size; i++)
+    if (buf[i] != 0)
+      {
+	einfo (_("%X%P: fixpath: %pB(%pA): DLL name `%s' is not at the end "
+		 "of its section, cannot reserve space\n"),
+	       tsec->owner, tsec, *name);
+	free (buf);
+	return false;
+      }
+
+  path = fixpath_find_dll (*name);
+  if (path != NULL && strlen (path) + 1 > pe_dll_fixpath_size)
+    {
+      einfo (_("%X%P: fixpath: DLL path `%s' (%u bytes) does not fit into "
+	       "--fixpath-size=%u\n"),
+	     path, (unsigned) (strlen (path) + 1), pe_dll_fixpath_size);
+      free (path);
+      free (buf);
+      return false;
+    }
+
+  need = toff + pe_dll_fixpath_size;
+  if (need > size || path != NULL)
+    {
+      bfd_size_type nsize = need > size ? need : size;
+      bfd_byte *nbuf = xcalloc (nsize, 1);
+
+      memcpy (nbuf, buf, size);
+      if (path != NULL)
+	{
+	  memset (nbuf + toff, 0, pe_dll_fixpath_size);
+	  memcpy (nbuf + toff, path, strlen (path));
+	  if (verbose)
+	    info_msg (_("%P: fixpath: importing %s as %s\n"), *name, path);
+	}
+      tsec->contents = nbuf;
+      tsec->flags |= SEC_IN_MEMORY | SEC_HAS_CONTENTS;
+      tsec->rawsize = 0;
+      bfd_set_section_size (tsec, nsize);
+      if (bfd_get_flavour (tsec->owner) == bfd_target_coff_flavour
+	  && coff_section_data (tsec->owner, tsec) != NULL
+	  && coff_section_data (tsec->owner, tsec)->contents != NULL)
+	coff_section_data (tsec->owner, tsec)->contents = nbuf;
+    }
+
+  free (path);
+  free (buf);
+  return true;
+}
+
+static void
+fixpath_scan_descriptors (bfd *ibfd, asection *sec, bool delayed)
+{
+  /* IMAGE_IMPORT_DESCRIPTOR: 20 bytes, Name RVA at offset 12.
+     ImgDelayDescr: 32 bytes, DLL name RVA at offset 4.  */
+  const bfd_vma desc_size = delayed ? 32 : 20;
+  const bfd_vma name_field = delayed ? 4 : 12;
+  bfd_byte *contents = NULL;
+  arelent **relocs = NULL;
+  asymbol **symbols;
+  long rel_size, nrelocs;
+  bfd_vma off;
+
+  if (sec->size < desc_size || (sec->flags & SEC_EXCLUDE) != 0)
+    return;
+
+  if (!bfd_generic_link_read_symbols (ibfd))
+    {
+      einfo (_("%X%P: fixpath: %pB: could not read symbols: %E\n"), ibfd);
+      return;
+    }
+  symbols = bfd_get_outsymbols (ibfd);
+
+  rel_size = bfd_get_reloc_upper_bound (ibfd, sec);
+  if (rel_size <= 0
+      || !bfd_malloc_and_get_section (ibfd, sec, &contents))
+    {
+      einfo (_("%X%P: fixpath: %pB(%pA): cannot read import descriptor\n"),
+	     ibfd, sec);
+      free (contents);
+      return;
+    }
+  relocs = xmalloc (rel_size);
+  nrelocs = bfd_canonicalize_reloc (ibfd, sec, relocs, symbols);
+  if (nrelocs < 0)
+    {
+      einfo (_("%X%P: fixpath: %pB(%pA): unable to process relocs: %E\n"),
+	     ibfd, sec);
+      goto out;
+    }
+
+  for (off = 0; off + desc_size <= sec->size; off += desc_size)
+    {
+      asection *tsec;
+      bfd_vma toff;
+      char *name;
+      struct fixpath_import *imp;
+
+      if (!fixpath_resolve_reloc (sec, contents, relocs, nrelocs,
+				  off + name_field, &tsec, &toff))
+	{
+	  einfo (_("%X%P: fixpath: %pB(%pA+%#" PRIx64 "): cannot find the "
+		   "DLL name of the import descriptor\n"),
+		 ibfd, sec, (uint64_t) off);
+	  continue;
+	}
+      if (!fixpath_reserve_name (tsec, toff, &name))
+	continue;
+
+      fixpath_imports = xrealloc (fixpath_imports,
+				  (fixpath_num_imports + 1)
+				  * sizeof (*fixpath_imports));
+      imp = &fixpath_imports[fixpath_num_imports++];
+      imp->desc_sec = sec;
+      imp->desc_off = off;
+      imp->dll_name = name;
+      imp->delayed = delayed;
+    }
+
+ out:
+  free (relocs);
+  free (contents);
+}
+
+/* Called from after_open, once all input files (including the import
+   objects synthesized by ld itself) are known.  */
+
+void
+pe_fixpath_build_section (bfd *abfd, struct bfd_link_info *info)
+{
+  lang_input_statement_type *fixpath_file;
+  bfd *fixpath_bfd;
+  bfd_size_type size;
+  bfd *ibfd;
+  size_t i;
+
+  if (!pe_dll_fixpath || bfd_link_relocatable (info))
+    return;
+
+  for (ibfd = info->input_bfds; ibfd != NULL; ibfd = ibfd->link.next)
+    {
+      asection *sec;
+
+      if (bfd_get_flavour (ibfd) != bfd_target_coff_flavour)
+	continue;
+      for (sec = ibfd->sections; sec != NULL; sec = sec->next)
+	if (strcmp (sec->name, ".idata$2") == 0)
+	  fixpath_scan_descriptors (ibfd, sec, false);
+	else if (strcmp (sec->name, ".didat$2") == 0)
+	  fixpath_scan_descriptors (ibfd, sec, true);
+    }
+
+  size = 16 + 4 + sizeof (fixpath_url) + 4;
+  for (i = 0; i < fixpath_num_imports; i++)
+    size += strlen (fixpath_imports[i].dll_name) + 1;
+
+  fixpath_file = lang_add_input_file ("fixpath stuff",
+				      lang_input_file_is_fake_enum, NULL);
+  fixpath_file->the_bfd = fixpath_bfd
+    = bfd_create ("fixpath stuff", abfd);
+  if (fixpath_bfd == NULL
+      || !bfd_set_arch_mach (fixpath_bfd, bfd_get_arch (abfd),
+			     bfd_get_mach (abfd)))
+    {
+      fatal (_("%P: can not create BFD: %E\n"));
+      return;
+    }
+
+  fixpath_s = bfd_make_section_old_way (fixpath_bfd, ".fixPath");
+  if (fixpath_s == NULL
+      || !bfd_set_section_flags (fixpath_s, (SEC_HAS_CONTENTS
+					     | SEC_ALLOC
+					     | SEC_LOAD
+					     | SEC_READONLY
+					     | SEC_DATA
+					     | SEC_KEEP
+					     | SEC_IN_MEMORY))
+      || !bfd_set_section_alignment (fixpath_s, 2))
+    {
+      einfo (_("%X%P: can not create .fixPath section: %E\n"));
+      fixpath_s = NULL;
+      return;
+    }
+  bfd_set_section_size (fixpath_s, size);
+  fixpath_s->contents = xcalloc (size, 1);
+
+  ldlang_add_file (fixpath_file);
+}
+
+static bfd_vma
+fixpath_import_vma (const struct fixpath_import *imp)
+{
+  return (imp->desc_sec->output_section->vma
+	  + imp->desc_sec->output_offset + imp->desc_off);
+}
+
+static int
+fixpath_import_cmp (const void *a, const void *b)
+{
+  const struct fixpath_import *ia = a;
+  const struct fixpath_import *ib = b;
+  bfd_vma va = fixpath_import_vma (ia);
+  bfd_vma vb = fixpath_import_vma (ib);
+
+  if (ia->delayed != ib->delayed)
+    return ia->delayed ? 1 : -1;
+  return va < vb ? -1 : va > vb ? 1 : 0;
+}
+
+/* Called from finish, after all sections have been placed.  */
+
+void
+pe_fixpath_fill_section (bfd *abfd, struct bfd_link_info *info)
+{
+  bfd_byte *p;
+  size_t i, n_idata = 0, n_didata = 0;
+
+  if (fixpath_s == NULL || bfd_link_relocatable (info))
+    return;
+
+  for (i = 0; i < fixpath_num_imports; i++)
+    {
+      asection *os = fixpath_imports[i].desc_sec->output_section;
+
+      if (os == NULL || bfd_is_abs_section (os))
+	{
+	  einfo (_("%X%P: fixpath: %pB(%pA): import descriptor was "
+		   "discarded\n"),
+		 fixpath_imports[i].desc_sec->owner,
+		 fixpath_imports[i].desc_sec);
+	  return;
+	}
+      if (fixpath_imports[i].delayed)
+	n_didata++;
+      else
+	n_idata++;
+    }
+
+  qsort (fixpath_imports, fixpath_num_imports, sizeof (*fixpath_imports),
+	 fixpath_import_cmp);
+
+  p = fixpath_s->contents;
+  bfd_put_32 (abfd, FIXPATH_VERSION, p);
+  bfd_put_32 (abfd, pe_dll_fixpath_size, p + 4);
+  bfd_put_32 (abfd, n_idata, p + 8);
+  bfd_put_32 (abfd, n_didata, p + 12);
+  p += 16;
+  for (i = 0; i < fixpath_num_imports; i++)
+    {
+      size_t len = strlen (fixpath_imports[i].dll_name) + 1;
+
+      memcpy (p, fixpath_imports[i].dll_name, len);
+      p += len;
+    }
+  p += 4;
+  memcpy (p, fixpath_url, sizeof (fixpath_url));
+  p += sizeof (fixpath_url) + 4;
+
+  if (p != fixpath_s->contents + fixpath_s->size)
+    einfo (_("%X%P: fixpath: internal error: .fixPath size mismatch\n"));
 }
 
 /* These are the main functions, called from the emulation.  The first

@@ -40,6 +40,9 @@ extern int pep_use_nul_prefixed_import_tables;
 extern int pep_use_coff_long_section_names;
 extern int pep_leading_underscore;
 extern int pep_dll_enable_reloc_section;
+extern int pep_dll_fixpath;
+extern unsigned int pep_dll_fixpath_size;
+extern void pep_dll_add_fixpath_dir (const char *);
 
 typedef enum { EXCLUDESYMS, EXCLUDELIBS, EXCLUDEFORIMPLIB } exclude_type;
 
@@ -60,5 +63,7 @@ extern void pep_create_import_fixup  (arelent * rel, asection *, bfd_vma,
 				      char *, const char *);
 extern bool pep_bfd_is_dll  (bfd *);
 extern void pep_output_file_set_long_section_names (bfd *);
+extern void pep_fixpath_build_section (bfd *, struct bfd_link_info *);
+extern void pep_fixpath_fill_section (bfd *, struct bfd_link_info *);
 
 #endif /* PEP_DLL_H */

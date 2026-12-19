@@ -39,6 +39,9 @@
 				    pep_use_coff_long_section_names
 #define pe_leading_underscore	    pep_leading_underscore
 #define pe_dll_enable_reloc_section pep_dll_enable_reloc_section
+#define pe_dll_fixpath              pep_dll_fixpath
+#define pe_dll_fixpath_size         pep_dll_fixpath_size
+#define pe_dll_add_fixpath_dir      pep_dll_add_fixpath_dir
 
 /* Unique global name for functions to avoid double defined symbols.  */
 #define pe_find_data_imports        pep_find_data_imports
@@ -56,6 +59,8 @@
 #define pe_bfd_is_dll		    pep_bfd_is_dll
 #define pe_output_file_set_long_section_names \
 				    pep_output_file_set_long_section_names
+#define pe_fixpath_build_section    pep_fixpath_build_section
+#define pe_fixpath_fill_section     pep_fixpath_fill_section
 
 /* Uses PE+.  */
 #define pe_use_plus

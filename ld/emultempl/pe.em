@@ -328,6 +328,10 @@ gld${EMULATION_NAME}_add_options
     {"disable-wdmdriver", no_argument, NULL, OPTION_DISABLE_WDM_DRIVER},
     {"tsaware", no_argument, NULL, OPTION_TERMINAL_SERVER_AWARE},
     {"disable-tsaware", no_argument, NULL, OPTION_DISABLE_TERMINAL_SERVER_AWARE},
+    {"fixpath", no_argument, NULL, OPTION_FIXPATH},
+    {"disable-fixpath", no_argument, NULL, OPTION_DISABLE_FIXPATH},
+    {"fixpath-size", required_argument, NULL, OPTION_FIXPATH_SIZE},
+    {"fixpath-dll-dir", required_argument, NULL, OPTION_FIXPATH_DLL_DIR},
     {"build-id", optional_argument, NULL, OPTION_BUILD_ID},
 #ifdef PDB_H
     {"pdb", required_argument, NULL, OPTION_PDB},
@@ -480,6 +484,12 @@ gld${EMULATION_NAME}_list_options (FILE *file)
   fprintf (file, _("  --[disable-]no-bind                Do not bind this image\n"));
   fprintf (file, _("  --[disable-]wdmdriver              Driver uses the WDM model\n"));
   fprintf (file, _("  --[disable-]tsaware                Image is Terminal Server aware\n"));
+  fprintf (file, _("  --[disable-]fixpath                Reserve space for rewriting imported DLL\n"
+		   "                                       names and emit a .fixPath section\n"));
+  fprintf (file, _("  --fixpath-size=<size>              Bytes reserved per DLL name, including\n"
+		   "                                       the terminating NUL (default 301)\n"));
+  fprintf (file, _("  --fixpath-dll-dir=<dir>            Import a DLL found in <dir> by its absolute\n"
+		   "                                       path (implies --fixpath, may be repeated)\n"));
   fprintf (file, _("  --build-id[=STYLE]                 Generate build ID\n"));
 #ifdef PDB_H
   fprintf (file, _("  --pdb=[FILENAME]                   Generate PDB file\n"));
@@ -920,6 +930,26 @@ gld${EMULATION_NAME}_handle_option (int optc)
       break;
     case OPTION_DISABLE_TERMINAL_SERVER_AWARE:
       pe_dll_characteristics &= ~ IMAGE_DLLCHARACTERISTICS_TERMINAL_SERVER_AWARE;
+      break;
+    case OPTION_FIXPATH:
+      pe_dll_fixpath = 1;
+      break;
+    case OPTION_DISABLE_FIXPATH:
+      pe_dll_fixpath = 0;
+      break;
+    case OPTION_FIXPATH_DLL_DIR:
+      pe_dll_add_fixpath_dir (optarg);
+      pe_dll_fixpath = 1;
+      break;
+    case OPTION_FIXPATH_SIZE:
+      {
+	char *end;
+	unsigned long val = strtoul (optarg, &end, 0);
+
+	if (*end != '\0' || val < 2 || val > 0xffff)
+	  fatal (_("%P: invalid --fixpath-size: %s\n"), optarg);
+	pe_dll_fixpath_size = val;
+      }
       break;
     case OPTION_BUILD_ID:
       free ((char *) emit_build_id);
@@ -1906,6 +1936,9 @@ gld${EMULATION_NAME}_after_open (void)
 	  }
       }
   }
+
+  /* Reserve space for the DLL names and create the .fixPath section.  */
+  pe_fixpath_build_section (link_info.output_bfd, &link_info);
 }
 
 static void
@@ -2145,6 +2178,9 @@ gld${EMULATION_NAME}_finish (void)
 	asec->flags |= SEC_DATA;
       }
   }
+
+  /* All sections are placed now: write the .fixPath contents.  */
+  pe_fixpath_fill_section (link_info.output_bfd, &link_info);
 }
 
 

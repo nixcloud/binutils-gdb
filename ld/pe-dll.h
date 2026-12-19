@@ -39,6 +39,9 @@ extern int pe_use_nul_prefixed_import_tables;
 extern int pe_use_coff_long_section_names;
 extern int pe_leading_underscore;
 extern int pe_dll_enable_reloc_section;
+extern int pe_dll_fixpath;
+extern unsigned int pe_dll_fixpath_size;
+extern void pe_dll_add_fixpath_dir (const char *);
 
 typedef enum { EXCLUDESYMS, EXCLUDELIBS, EXCLUDEFORIMPLIB } exclude_type;
 
@@ -70,5 +73,9 @@ extern bool pe_bfd_is_dll
   (bfd *);
 extern void pe_output_file_set_long_section_names
   (bfd *);
+extern void pe_fixpath_build_section
+  (bfd *, struct bfd_link_info *);
+extern void pe_fixpath_fill_section
+  (bfd *, struct bfd_link_info *);
 
 #endif /* PE_DLL_H */
